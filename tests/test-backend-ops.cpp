@@ -4340,6 +4340,126 @@ struct test_rms_norm_mul_add : public test_case {
 };
 
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
+struct test_add_gelu : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const std::string layout;
+    const bool fanout;
+
+    std::string op_desc(ggml_tensor *) override { return "ADD_GELU"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return type == GGML_TYPE_F16 ? 5e-5 : 5e-7; }
+    std::string vars() override { return VARS_TO_STR4(type, ne, layout, fanout); }
+
+    test_add_gelu(ggml_type type, std::array<int64_t, 4> ne, std::string layout = "packed", bool fanout = false)
+        : type(type), ne(ne), layout(std::move(layout)), fanout(fanout) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a;
+        if (layout == "unaligned") {
+            const int64_t n = ne[0]*ne[1]*ne[2]*ne[3];
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, type, n + 1);
+            a = ggml_reshape_4d(ctx, ggml_view_1d(ctx, base, n, ggml_type_size(type)), ne[0], ne[1], ne[2], ne[3]);
+        } else if (layout == "strided") {
+            ggml_tensor * base = ggml_new_tensor_4d(ctx, type, ne[0]*2, ne[1], ne[2], ne[3]);
+            a = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3], 0);
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            if (type == GGML_TYPE_F32) {
+                a = ggml_scale(ctx, a, 1.0f);
+            }
+        }
+        const auto bias_ne = layout == "same_shape" ? ne : std::array<int64_t, 4>{ne[0], 1, 1, 1};
+        ggml_tensor * bias = ggml_new_tensor(ctx, type, 4, bias_ne.data());
+        ggml_tensor * add = layout == "inplace" ? ggml_add_inplace(ctx, a, bias) : ggml_add(ctx, a, bias);
+        ggml_tensor * out = layout == "inplace" ? ggml_gelu_inplace(ctx, add) : ggml_gelu(ctx, add);
+        if (fanout) {
+            out = ggml_add(ctx, out, add);
+        }
+        return out;
+    }
+};
+
+struct test_bias_residual : public test_case {
+    const ggml_type type;
+    const ggml_type type_addend;
+    const std::array<int64_t, 4> ne;
+    const bool broadcast;
+    const bool view; // non-contiguous a via view_4d
+    const bool bias_first;
+    const bool swap;
+    const bool fanout;
+    const bool unaligned;
+    const bool inplace;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "BIAS_RESIDUAL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR10(type, type_addend, ne, broadcast, view, bias_first, swap, fanout, unaligned, inplace);
+    }
+
+    test_bias_residual(ggml_type type = GGML_TYPE_F32,
+            ggml_type type_addend = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {64, 5, 4, 3},
+            bool broadcast = false,
+            bool view = false, bool bias_first = false, bool swap = false, bool fanout = false, bool unaligned = false, bool inplace = false)
+        : type(type), type_addend(type_addend), ne(ne), broadcast(broadcast), view(view), bias_first(bias_first), swap(swap), fanout(fanout), unaligned(unaligned), inplace(inplace) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        std::array<int64_t, 4> broadcast_dims = {ne[0], 1, 1, 1};
+
+        ggml_tensor * a;
+        if (view) {
+            std::array<int64_t, 4> parent = { ne[0] * 3, ne[1] * 2, ne[2], ne[3] };
+            a = ggml_new_tensor(ctx, type, 4, parent.data());
+            ggml_set_name(a, "a_parent");
+            a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "a");
+        } else if (unaligned) {
+            const int64_t n = ne[0]*ne[1]*ne[2]*ne[3];
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, type, n + 1);
+            a = ggml_reshape_4d(ctx, ggml_view_1d(ctx, base, n, ggml_type_size(type)), ne[0], ne[1], ne[2], ne[3]);
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_name(a, "a");
+            if (bias_first && type == GGML_TYPE_F32) {
+                a = ggml_scale(ctx, a, 1.0f);
+            }
+        }
+
+        ggml_tensor * b = ggml_new_tensor(ctx, type_addend, 4, bias_first ? broadcast_dims.data() : ne.data());
+        ggml_tensor * c = ggml_new_tensor(ctx, type_addend, 4, broadcast ? broadcast_dims.data() : ne.data());
+
+        ggml_set_name(b, "b");
+        ggml_set_name(c, "c");
+
+        ggml_tensor * mid = inplace ? ggml_add_inplace(ctx, a, b) : ggml_add(ctx, a, b);
+        ggml_tensor * out = swap ? ggml_add(ctx, c, mid) : ggml_add(ctx, mid, c);
+        if (fanout) {
+            out = ggml_add(ctx, out, mid);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    double max_nmse_err() override {
+        // Fused ADDs can keep FP32 intermediates while the CPU rounds each ADD to FP16/BF16.
+        if (type == GGML_TYPE_F16) {
+            return 1e-6;
+        }
+        if (type == GGML_TYPE_BF16) {
+            return 1e-4;
+        }
+        return test_case::max_nmse_err();
+    }
+};
+
 struct test_add_add : public test_case {
     const ggml_type type;
     const ggml_type type_addend;
@@ -12262,6 +12382,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::default_random_engine rng(0);
 
     // unary ops
+    for (int64_t n : {3, 4, 127, 128}) {
+        test_cases.emplace_back(new test_add_gelu(GGML_TYPE_F32, {n, 7, 2, 2}));
+    }
+    for (int64_t rows : {196, 784}) {
+        test_cases.emplace_back(new test_add_gelu(GGML_TYPE_F32, {4096, rows, 1, 1}));
+        test_cases.emplace_back(new test_bias_residual(GGML_TYPE_F32, GGML_TYPE_F32, {1024, rows, 1, 1}, false, false, true));
+    }
+    for (const char * layout : {"unaligned", "inplace", "strided", "same_shape"}) {
+        test_cases.emplace_back(new test_add_gelu(GGML_TYPE_F32, {128, 7, 2, 2}, layout));
+    }
+    test_cases.emplace_back(new test_add_gelu(GGML_TYPE_F32, {128, 7, 2, 2}, "packed", true));
+    test_cases.emplace_back(new test_add_gelu(GGML_TYPE_F16, {128, 7, 2, 2}));
+    for (bool swap : {false, true}) {
+        test_cases.emplace_back(new test_bias_residual(GGML_TYPE_F32, GGML_TYPE_F32, {128, 7, 2, 2}, false, false, true, swap));
+    }
+    test_cases.emplace_back(new test_bias_residual(GGML_TYPE_F32, GGML_TYPE_F32, {128, 7, 2, 2}, false, true, true));
+    test_cases.emplace_back(new test_bias_residual(GGML_TYPE_F32, GGML_TYPE_F32, {128, 7, 2, 2}, false, false, true, false, true));
+    test_cases.emplace_back(new test_bias_residual(GGML_TYPE_F32, GGML_TYPE_F32, {128, 7, 2, 2}, false, false, true, false, false, true));
+    test_cases.emplace_back(new test_bias_residual(GGML_TYPE_F32, GGML_TYPE_F32, {128, 7, 2, 2}, false, false, true, false, false, false, true));
     test_cases.emplace_back(new test_unary_softplus_neg());
     test_cases.emplace_back(new test_unary_elu_small(-1e-5f));
     test_cases.emplace_back(new test_unary_elu_small(-1.0f));

@@ -136,3 +136,5 @@ __device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float g
             return up * gate;
     }
 }
+
+void ggml_cuda_op_add_gelu(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * dst);

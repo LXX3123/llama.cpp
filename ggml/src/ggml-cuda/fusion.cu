@@ -1024,6 +1024,13 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
+static bool ggml_cuda_pointwise_alias_safe(const ggml_tensor * dst, const ggml_tensor * src) {
+    const uintptr_t d = (uintptr_t) dst->data;
+    const uintptr_t s = (uintptr_t) src->data;
+    const bool overlap = (d <= s && s - d < ggml_nbytes(dst)) || (s <= d && d - s < ggml_nbytes(src));
+    return !overlap || (d == s && ggml_are_same_layout(dst, src));
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -1135,6 +1142,51 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
+    }
+
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_ADD) {
+        const ggml_tensor * add = cgraph->nodes[node_idx];
+        const ggml_tensor * out = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * x = add->src[0];
+        const ggml_tensor * bias = add->src[1];
+        const ggml_tensor * residual = out->src[out->src[0] == add ? 1 : 0];
+        if (x->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 ||
+                add->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(x) || !ggml_is_contiguous(bias) || !ggml_is_contiguous(residual) || !ggml_is_contiguous(out) ||
+                !ggml_is_vector(bias) || bias->ne[0] != x->ne[0] ||
+                !ggml_are_same_shape(x, residual) || !ggml_are_same_shape(x, out) ||
+                ggml_nelements(x) <= 0 || ggml_nelements(x) > INT_MAX) {
+            return false;
+        }
+        const uintptr_t out_start = (uintptr_t) out->data;
+        const uintptr_t bias_start = (uintptr_t) bias->data;
+        if ((out_start <= bias_start && bias_start - out_start < ggml_nbytes(out)) ||
+                (bias_start <= out_start && out_start - bias_start < ggml_nbytes(bias))) {
+            return false;
+        }
+        return ggml_cuda_pointwise_alias_safe(out, x) && ggml_cuda_pointwise_alias_safe(out, residual);
+    }
+
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_UNARY &&
+            unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_GELU) {
+        const ggml_tensor * add = cgraph->nodes[node_idx];
+        const ggml_tensor * gelu = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * x = add->src[0];
+        const ggml_tensor * bias = add->src[1];
+        if (ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU || x->type != GGML_TYPE_F32 ||
+                bias->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || gelu->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(x) || !ggml_is_contiguous(bias) || !ggml_is_contiguous(gelu) ||
+                !ggml_is_vector(bias) || bias->ne[0] != x->ne[0] ||
+                !ggml_are_same_shape(x, gelu) || ggml_nelements(x) <= 0 || ggml_nelements(x) > INT_MAX) {
+            return false;
+        }
+        const uintptr_t out_start = (uintptr_t) gelu->data;
+        const uintptr_t bias_start = (uintptr_t) bias->data;
+        if ((out_start <= bias_start && bias_start - out_start < ggml_nbytes(gelu)) ||
+                (bias_start <= out_start && out_start - bias_start < ggml_nbytes(bias))) {
+            return false;
+        }
+        return ggml_cuda_pointwise_alias_safe(gelu, x);
     }
 
     if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_NORM && ops.begin()[1] == GGML_OP_MUL) {
@@ -2155,6 +2207,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_cuda_op_snake_fused(*cuda_ctx, x, a, inv_b, add);
             return 4;
         }
+    }
+
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const bool rtx = cc == GGML_CUDA_CC_AMPERE_GA10X || cc == GGML_CUDA_CC_ADA_LOVELACE || cc == GGML_CUDA_CC_BLACKWELL;
+    if (rtx && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, {})) {
+        ggml_cuda_op_add_bias_residual(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
+    }
+    if (rtx && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_GELU })) {
+        ggml_cuda_op_add_gelu(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
     }
 
     // multi-(add or mul)

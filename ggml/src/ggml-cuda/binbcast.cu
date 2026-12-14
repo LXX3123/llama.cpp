@@ -3,6 +3,65 @@
 #include <cstdint>
 #include <utility>
 
+template <bool vec4, bool residual_first>
+static __global__ void add_bias_residual_f32(const float * x, const float * bias, const float * residual,
+                                           float * dst, const int n, const uint3 ncols) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const int col = fastmodulo(i, ncols);
+    if constexpr (vec4) {
+        const float4 a = ((const float4 *) x)[i];
+        const float4 b = ((const float4 *) bias)[col];
+        const float4 r = ((const float4 *) residual)[i];
+        const float4 sum = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+        if constexpr (residual_first) {
+            ((float4 *) dst)[i] = make_float4(__fadd_rn(r.x, sum.x), __fadd_rn(r.y, sum.y), __fadd_rn(r.z, sum.z), __fadd_rn(r.w, sum.w));
+        } else {
+            ((float4 *) dst)[i] = make_float4(__fadd_rn(sum.x, r.x), __fadd_rn(sum.y, r.y), __fadd_rn(sum.z, r.z), __fadd_rn(sum.w, r.w));
+        }
+    } else {
+        const float sum = __fadd_rn(x[i], bias[col]);
+        dst[i] = residual_first ? __fadd_rn(residual[i], sum) : __fadd_rn(sum, residual[i]);
+    }
+}
+
+template <bool vec4>
+static void launch_add_bias_residual(const ggml_tensor * x, const ggml_tensor * bias, const ggml_tensor * residual,
+                                     ggml_tensor * dst, bool residual_first, cudaStream_t stream) {
+    const int n = ggml_nelements(x)/(vec4 ? 4 : 1);
+    const uint3 ncols = init_fastdiv_values(x->ne[0]/(vec4 ? 4 : 1));
+    const auto params = ggml_cuda_kernel_launch_params((dim3) ((n - 1)/256 + 1), 256, 0, stream);
+    if (residual_first) {
+        ggml_cuda_kernel_launch(add_bias_residual_f32<vec4, true>, params, (const float *) x->data,
+                               (const float *) bias->data, (const float *) residual->data, (float *) dst->data, n, ncols);
+    } else {
+        ggml_cuda_kernel_launch(add_bias_residual_f32<vec4, false>, params, (const float *) x->data,
+                               (const float *) bias->data, (const float *) residual->data, (float *) dst->data, n, ncols);
+    }
+}
+
+void ggml_cuda_op_add_bias_residual(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * dst) {
+    const ggml_tensor * x = add->src[0];
+    const ggml_tensor * bias = add->src[1];
+    const bool residual_first = dst->src[1] == add;
+    const ggml_tensor * residual = dst->src[residual_first ? 0 : 1];
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 && residual->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(bias) && ggml_is_contiguous(residual) && ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_is_vector(bias) && bias->ne[0] == x->ne[0]);
+    GGML_ASSERT(ggml_are_same_shape(x, residual) && ggml_are_same_shape(x, dst));
+    GGML_ASSERT(ggml_nelements(x) > 0 && ggml_nelements(x) <= INT_MAX);
+    const uintptr_t pointers = (uintptr_t) x->data | (uintptr_t) bias->data | (uintptr_t) residual->data | (uintptr_t) dst->data;
+    if (x->ne[0] % 4 == 0 && pointers % sizeof(float4) == 0) {
+        launch_add_bias_residual<true>(x, bias, residual, dst, residual_first, ctx.stream());
+    } else {
+        launch_add_bias_residual<false>(x, bias, residual, dst, residual_first, ctx.stream());
+    }
+}
+
 template<typename T, size_t>
 using type_for_index = T;
 

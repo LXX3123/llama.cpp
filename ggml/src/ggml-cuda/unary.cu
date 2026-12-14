@@ -114,6 +114,45 @@ static __device__ __forceinline__ float op_trunc(float x) {
     return trunc(x);
 }
 
+template <bool vec4>
+static __global__ void add_gelu_f32(const float * x, const float * bias, float * dst, const int n, const uint3 ncols) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const int col = fastmodulo(i, ncols);
+    if constexpr (vec4) {
+        const float4 value = ((const float4 *) x)[i];
+        const float4 b = ((const float4 *) bias)[col];
+        ((float4 *) dst)[i] = make_float4(op_gelu(__fadd_rn(value.x, b.x)), op_gelu(__fadd_rn(value.y, b.y)),
+                                        op_gelu(__fadd_rn(value.z, b.z)), op_gelu(__fadd_rn(value.w, b.w)));
+    } else {
+        dst[i] = op_gelu(__fadd_rn(x[i], bias[col]));
+    }
+}
+
+void ggml_cuda_op_add_gelu(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * dst) {
+    const ggml_tensor * x = add->src[0];
+    const ggml_tensor * bias = add->src[1];
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(bias) && ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_is_vector(bias) && bias->ne[0] == x->ne[0]);
+    GGML_ASSERT(ggml_nelements(x) > 0 && ggml_nelements(x) <= INT_MAX);
+    const uintptr_t pointers = (uintptr_t) x->data | (uintptr_t) bias->data | (uintptr_t) dst->data;
+    const bool vec4 = x->ne[0] % 4 == 0 && pointers % sizeof(float4) == 0;
+    const int n = ggml_nelements(x)/(vec4 ? 4 : 1);
+    const uint3 ncols = init_fastdiv_values(x->ne[0]/(vec4 ? 4 : 1));
+    const int blocks = (n - 1)/CUDA_GELU_BLOCK_SIZE + 1;
+    const auto params = ggml_cuda_kernel_launch_params((dim3) blocks, CUDA_GELU_BLOCK_SIZE, 0, ctx.stream());
+    if (vec4) {
+        ggml_cuda_kernel_launch(add_gelu_f32<true>, params, (const float *) x->data, (const float *) bias->data, (float *) dst->data, n, ncols);
+    } else {
+        ggml_cuda_kernel_launch(add_gelu_f32<false>, params, (const float *) x->data, (const float *) bias->data, (float *) dst->data, n, ncols);
+    }
+}
+
 template <float (*op)(float), typename T>
 static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
     ggml_cuda_pdl_lc();
