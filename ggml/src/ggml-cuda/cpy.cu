@@ -11,6 +11,18 @@ const int CUDA_CPY_TILE_DIM_2D = 32; // 2D tile dimension for transposed blocks
 const int CUDA_CPY_BLOCK_NM = 8;     // block size of 3rd dimension if available
 const int CUDA_CPY_BLOCK_ROWS = 8;   // block dimension for marching through rows
 
+static __global__ void cpy_f32_f16_head64(const char * src, half * dst, int64_t tokens,
+        size_t nb1, size_t nb2, size_t nb3, int64_t heads) {
+    const int64_t token = int64_t(blockIdx.x) * 4 + threadIdx.y;
+    if (token >= tokens) {
+        return;
+    }
+    const int channel = 2 * threadIdx.x;
+    const float2 value = *(const float2 *) (src + token * nb1 + blockIdx.y * nb2 + blockIdx.z * nb3 + channel * sizeof(float));
+    const int64_t offset = ((int64_t(blockIdx.z) * heads + blockIdx.y) * tokens + token) * 64 + channel;
+    *(half2 *) (dst + offset) = __halves2half2(ggml_cuda_cast<half>(value.x), ggml_cuda_cast<half>(value.y));
+}
+
 template <cpy_kernel_t cpy_1>
 static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne,
                                   const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
@@ -529,7 +541,21 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16) {
-        if (contiguous_srcs) {
+        if ((ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X ||
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_ADA_LOVELACE ||
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL) && !ggml_is_contiguous(src0) &&
+                ggml_is_contiguous(src1) && ggml_are_same_shape(src0, src1) &&
+                ne00 == 64 && ne01 >= 32 && ne01 <= INT_MAX / 64 && ne > 0 && ne <= INT_MAX &&
+                ne02 > 0 && ne02 <= 65535 && src0->ne[3] > 0 && src0->ne[3] <= 65535 &&
+                nb01 > 0 && nb01 <= INT_MAX && nb02 > 0 && nb02 <= INT_MAX && nb03 > 0 && nb03 <= INT_MAX &&
+                nb00 == sizeof(float) && nb01 % sizeof(float2) == 0 &&
+                nb02 % sizeof(float2) == 0 && nb03 % sizeof(float2) == 0 &&
+                (uintptr_t) src0_ddc % alignof(float2) == 0 && (uintptr_t) src1_ddc % alignof(half2) == 0) {
+            // Each warp converts one head row without flattened tensor divisions.
+            cpy_f32_f16_head64<<<dim3((ne01 + 3) / 4, ne02, src0->ne[3]), dim3(WARP_SIZE, 4), 0, main_stream>>>(
+                src0_ddc, (half *) src1_ddc, ne01, nb01, nb02, nb03, ne02);
+            CUDA_CHECK(cudaGetLastError());
+        } else if (contiguous_srcs) {
             ggml_cpy_scalar_contiguous_cuda<float, half>
                 (src0_ddc, src1_ddc, ne, main_stream);
         } else {

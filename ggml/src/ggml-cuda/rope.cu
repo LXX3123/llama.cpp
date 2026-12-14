@@ -308,12 +308,13 @@ static __global__ void rope_multi(const T *            x,
     dst[idst + n_offs/2 + n_dims/2] = ggml_cuda_cast<D>(x0*sin_theta + x1*cos_theta);
 }
 
-template <bool forward, bool has_ff, typename T>
+template <bool forward, bool has_ff, typename T, bool packed_rows = false>
 static __global__ void rope_vision(const T *            x,
                                    T *                  dst,
                                    const int            ne00,
                                    const int            ne01,
                                    const int            ne02,
+                                   const int            nr,
                                    const int            s01,
                                    const int            s02,
                                    const int            s03,
@@ -329,13 +330,18 @@ static __global__ void rope_vision(const T *            x,
                                    const float          theta_scale,
                                    const float *        freq_factors,
                                    const mrope_sections sections) {
-    const int i0 = 2*(blockDim.y*blockIdx.y + threadIdx.y);
+    const int i0 = 2*(packed_rows ? blockDim.x*blockIdx.y + threadIdx.x : blockDim.y*blockIdx.y + threadIdx.y);
 
     if (i0 >= ne00) {
         return;
     }
 
-    const int row_dst = blockDim.x*blockIdx.x + threadIdx.x;
+    const int row_dst = packed_rows ? blockDim.y*blockIdx.x + threadIdx.y : blockDim.x*blockIdx.x + threadIdx.x;
+    if constexpr (packed_rows) {
+        if (row_dst >= nr) {
+            return;
+        }
+    }
 
     const uint32_t i3 = row_dst / (ne01 * ne02);
     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
@@ -531,23 +537,40 @@ static void rope_vision_cuda(const T *            x,
                              const rope_corr_dims corr_dims,
                              const float *        freq_factors,
                              const mrope_sections sections,
+                             const int            device,
                              cudaStream_t         stream) {
     GGML_ASSERT(ne00 % 2 == 0);
-    const dim3 block_dims(1, CUDA_ROPE_BLOCK_SIZE, 1);
-    const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
-    const dim3 block_nums(nr, n_blocks_x, 1);
-    // break down (head_dim, heads, seq) into (CUDA_ROPE_BLOCK_SIZE, x, heads * seq)
-    // where x ~= ceil(head_dim / CUDA_ROPE_BLOCK_SIZE);
+    const bool packed_rows = std::is_same_v<T, float> && (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_AMPERE_GA10X ||
+            ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_ADA_LOVELACE ||
+            ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_BLACKWELL) &&
+                             ne00 == 64 && n_dims == 32 && nr > 0;
+    // One warp handles one head row; four rows share a block.
+    const dim3 block_dims = packed_rows ? dim3(WARP_SIZE, 4, 1) : dim3(1, CUDA_ROPE_BLOCK_SIZE, 1);
+    const int n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
+    const dim3 block_nums = packed_rows ? dim3((nr - 1) / 4 + 1, 1, 1) : dim3(nr, n_blocks_x, 1);
 
     const float theta_scale = powf(freq_base, -2.0f/n_dims);
 
+    if (packed_rows) {
+        if (freq_factors == nullptr) {
+            rope_vision<forward, false, T, true><<<block_nums, block_dims, 0, stream>>>(
+                x, dst, ne00, ne01, ne02, nr, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
+                attn_factor, corr_dims, theta_scale, freq_factors, sections);
+        } else {
+            rope_vision<forward, true, T, true><<<block_nums, block_dims, 0, stream>>>(
+                x, dst, ne00, ne01, ne02, nr, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
+                attn_factor, corr_dims, theta_scale, freq_factors, sections);
+        }
+        return;
+    }
+
     if (freq_factors == nullptr) {
         rope_vision<forward, false, T><<<block_nums, block_dims, 0, stream>>>(
-            x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
+            x, dst, ne00, ne01, ne02, nr, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
             attn_factor, corr_dims, theta_scale, freq_factors, sections);
     } else {
         rope_vision<forward, true, T><<<block_nums, block_dims, 0, stream>>>(
-            x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
+            x, dst, ne00, ne01, ne02, nr, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
             attn_factor, corr_dims, theta_scale, freq_factors, sections);
     }
 }
@@ -709,15 +732,15 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
         if (src0->type == GGML_TYPE_F32) {
             rope_vision_cuda<forward>((const float *) src0_d, (float *) dst_d, ne00, ne01, ne02, s01, s02, s03, s1,
                                       s2, s3, n_dims, nr, pos, freq_scale, freq_base, ext_factor, attn_factor,
-                                      corr_dims, freq_factors, sections, stream);
+                                      corr_dims, freq_factors, sections, ctx.device, stream);
         } else if (src0->type == GGML_TYPE_F16) {
             rope_vision_cuda<forward>((const half *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02, s03, s1,
                                       s2, s3, n_dims, nr, pos, freq_scale, freq_base, ext_factor, attn_factor,
-                                      corr_dims, freq_factors, sections, stream);
+                                      corr_dims, freq_factors, sections, ctx.device, stream);
         } else if (src0->type == GGML_TYPE_BF16) {
             rope_vision_cuda<forward>((const nv_bfloat16 *) src0_d, (nv_bfloat16 *) dst_d, ne00, ne01, ne02, s01, s02, s03, s1,
                                       s2, s3, n_dims, nr, pos, freq_scale, freq_base, ext_factor, attn_factor,
-                                      corr_dims, freq_factors, sections, stream);
+                                      corr_dims, freq_factors, sections, ctx.device, stream);
         } else {
             GGML_ABORT("fatal error");
         }

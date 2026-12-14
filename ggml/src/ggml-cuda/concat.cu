@@ -2,6 +2,41 @@
 
 #include <stdint.h>
 
+static __global__ void concat_transposed_f32(const uint32_t * history, const uint32_t * input, uint32_t * dst,
+        int64_t prefix, int64_t channels, int64_t tokens) {
+    __shared__ uint32_t tile[32][33];
+    const int x = threadIdx.x;
+    const int y = threadIdx.y;
+    const int64_t channel = int64_t(blockIdx.x) * 32 + x;
+    const int64_t token = int64_t(blockIdx.y) * 32 + y;
+
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (channel < channels && token + j < tokens) {
+            tile[y + j][x] = input[(token + j) * channels + channel];
+        }
+    }
+    __syncthreads();
+
+    const int64_t out_channel = int64_t(blockIdx.x) * 32 + y;
+    const int64_t out_token = int64_t(blockIdx.y) * 32 + x;
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (out_channel + j < channels && out_token < tokens) {
+            dst[(out_channel + j) * (prefix + tokens) + prefix + out_token] = tile[x][y + j];
+        }
+    }
+
+    if (blockIdx.y == 0) {
+        for (int i = y * 32 + x; i < 32 * prefix; i += 256) {
+            const int64_t c = int64_t(blockIdx.x) * 32 + i / prefix;
+            if (c < channels) {
+                dst[c * (prefix + tokens) + i % prefix] = history[c * prefix + i % prefix];
+            }
+        }
+    }
+}
+
 // contiguous kernels
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(const T * x,
@@ -313,6 +348,23 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src0->type == src1->type);
     GGML_ASSERT(dst->type  == src0->type);
+
+    if ((ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X ||
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_ADA_LOVELACE ||
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL) && dim == 0 && src0->type == GGML_TYPE_F32 &&
+            src0->ne[0] > 0 && src0->ne[0] < 32 && src0->ne[1] >= 32 && src0->ne[1] <= INT_MAX &&
+            src1->ne[0] >= 32 && src1->ne[0] <= 32 * 65535 && src1->ne[1] == src0->ne[1] &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            dst->ne[0] == src0->ne[0] + src1->ne[0] && dst->ne[1] == src0->ne[1] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+            src1->nb[1] == sizeof(float) && src1->nb[0] == size_t(src1->ne[1]) * sizeof(float)) {
+        // Read token-major input and write channel-major output with coalesced accesses.
+        const dim3 grid((src0->ne[1] + 31) / 32, (src1->ne[0] + 31) / 32);
+        concat_transposed_f32<<<grid, dim3(32, 8), 0, stream>>>((const uint32_t *) src0->data,
+            (const uint32_t *) src1->data, (uint32_t *) dst->data, src0->ne[0], src0->ne[1], src1->ne[0]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     if (ggml_is_quantized(src0->type)) {
         if (dim == 3) {

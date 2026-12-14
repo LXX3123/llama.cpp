@@ -12377,8 +12377,49 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
+static void add_layout_schedule_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+
+    for (int64_t tokens : {32, 37, 196, 784}) {
+        cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, tokens, 0, 16));
+        cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {64, 16, tokens, 1}, {-1,-1,-1,-1}, {0,2,1,3}));
+        cases.emplace_back(new test_rope(GGML_TYPE_F32, {64, 16, tokens, 1}, 64, GGML_ROPE_TYPE_VISION, 512,
+                                         1.0f, 0.0f, 1.0f, false, 0, true));
+    }
+    if (perf) {
+        return;
+    }
+
+    // Exercise tile edges and the generic path outside the small-prefix dispatch.
+    for (int prefix : {1, 3, 31, 32}) {
+        for (int tokens : {31, 32, 33, 61}) {
+            cases.emplace_back(new test_concat(GGML_TYPE_F32, {prefix, 37, 1, 1}, tokens, 0, 16));
+        }
+    }
+    for (int tokens : {1, 31, 32, 33, 37}) {
+        cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {64, 3, tokens, 2}, {-1,-1,-1,-1}, {0,2,1,3}));
+    }
+    for (int width : {63, 65}) {
+        cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {width, 3, 37, 2}, {-1,-1,-1,-1}, {0,2,1,3}));
+    }
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (bool forward : {true, false}) {
+            for (bool ff : {false, true}) {
+                for (int view : {0, 1, 2}) {
+                    cases.emplace_back(new test_rope(type, {64, 3, 5, 1}, 64, GGML_ROPE_TYPE_VISION, 512,
+                                                     1.0f, 0.0f, 1.0f, ff, view, forward));
+                    if (forward) {
+                        cases.emplace_back(new test_rope(type, {64, 3, 5, 1}, 64, GGML_ROPE_TYPE_VISION, 512,
+                                                         1.0f, 0.0f, 1.0f, ff, view, forward, true));
+                    }
+                }
+            }
+        }
+    }
+}
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    add_layout_schedule_cases(test_cases, false);
     std::default_random_engine rng(0);
 
     // unary ops
@@ -16095,6 +16136,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    add_layout_schedule_cases(test_cases, true);
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
