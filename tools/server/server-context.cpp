@@ -301,6 +301,11 @@ struct server_slot {
     };
     tts_ctx tts;
 
+    // At most one on-device snapshot is valid per sequence. Its matching host
+    // checkpoint remains authoritative for cache eviction and slot persistence.
+    std::weak_ptr<const common_prompt_checkpoint> device_prefix;
+    common_prompt_checkpoint device_state;
+
     // speculative decoding
     common_speculative * spec;
 
@@ -4009,6 +4014,22 @@ private:
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     const auto & input_tokens = slot.task->tokens;
 
+                    // A multimodal server can still receive a text-only request.
+                    // Keep this opt-in: a second copy of the recurrent state uses device memory.
+                    static const bool enable_device_prefix = [] {
+                        const char * value = getenv("LLAMA_SERVER_DEVICE_PREFIX");
+                        return value && std::string(value) == "1";
+                    }();
+                    const bool use_device_prefix = enable_device_prefix && params_base.n_parallel == 1 &&
+                            params_base.cache_ram_mib == 0 && params_base.slot_save_path.empty() &&
+                            params_base.n_ctx_checkpoints > 0 && n_swa == 0 && llama_n_rs_seq(ctx_tgt) == 0 &&
+                            llama_model_is_hybrid(model_tgt) && !spec && !ctx_dft && slot.lora.empty() &&
+                            slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
+                            !slot.task->is_stateless() && !input_tokens.empty() && input_tokens[0] != LLAMA_TOKEN_NULL &&
+                            input_tokens.find_next_media_chunk(0).first == nullptr;
+                    constexpr auto prefix_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+                    std::shared_ptr<const common_prompt_checkpoint> restored_prefix;
+
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
 
@@ -4249,7 +4270,15 @@ private:
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                    if (use_device_prefix && slot.device_prefix.lock() == reuse.ckpt) {
+                                        if (slot.device_state.load_tgt(ctx_tgt, slot.id, prefix_flags)) {
+                                            restored_prefix = reuse.ckpt;
+                                            SLT_TRC(slot, "restored device prefix at %" PRId64 " tokens\n", cur.n_tokens);
+                                        } else {
+                                            slot.device_prefix.reset();
+                                        }
+                                    }
+                                    if ((!restored_prefix && !cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
@@ -4565,7 +4594,22 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        // The first batch after an exact restore has not run yet.
+                        // Preserve the original eviction policy when close to capacity.
+                        const bool same_prefix = restored_prefix && is_last_user_message &&
+                                restored_prefix->n_tokens == n_tokens_start && restored_prefix->pos_min == pos_min &&
+                                restored_prefix->pos_max == pos_max && !slot.prompt.checkpoints.empty() &&
+                                slot.prompt.checkpoints.back() == restored_prefix &&
+                                slot.prompt.checkpoints.size() + 2 < (size_t) params_base.n_ctx_checkpoints &&
+                                slot.task->n_tokens() - n_tokens_start <= n_ubatch;
+                        if (!same_prefix) {
+                            create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                            if (use_device_prefix && is_last_user_message && pos_min == pos_max) {
+                                slot.device_prefix.reset();
+                                slot.device_state.update_tgt(ctx_tgt, slot.id, prefix_flags);
+                                slot.device_prefix = slot.prompt.checkpoints.back();
+                            }
+                        }
                     }
                 }
 

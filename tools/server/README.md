@@ -473,6 +473,38 @@ docker run -p 8080:8080 -v /path/to/models:/models ghcr.io/ggml-org/llama.cpp:se
 docker run -p 8080:8080 -v /path/to/models:/models --gpus all ghcr.io/ggml-org/llama.cpp:server-cuda -m models/7B/ggml-model.gguf -c 512 --host 0.0.0.0 --port 8080 --n-gpu-layers 99
 ```
 
+### Reuse a hybrid model's recurrent prefix on the device
+
+For repeated text requests with the same system message and tool definitions, set
+`LLAMA_SERVER_DEVICE_PREFIX=1` before starting the server. This fork keeps a
+device copy of the checkpoint at the start of the last user message. On an exact
+checkpoint match the server restores that copy and can skip saving the same
+state again. The host checkpoint remains available. The feature is off by default.
+
+```sh
+LLAMA_SERVER_DEVICE_PREFIX=1 ./build/bin/llama-server \
+    -m Qwen3.5-2B-Q8_0.gguf -ngl 99 -np 1 -c 8192 --cache-ram 0 --jinja
+```
+
+Keep context checkpoints and request-level `cache_prompt` enabled. The fast
+path requires a single slot, a hybrid model without SWA or recurrent rollback,
+and a chat template providing the user-message boundary. It excludes speculative
+decoding, LoRA, slot files, stateless requests and prompts containing media.
+A vision projector may be loaded for other requests.
+
+Allow room for one extra recurrent checkpoint. Qwen3.5-2B used about 19.3 MiB
+on the test GPU. The size depends on the model. Unset the variable or set it to
+`0` and restart to disable the extra allocation. Use `-lv 4` to look for
+`restored device prefix` in a test run. Verbose logs can include prompt text.
+
+Run the A/B smoke test from the repository root, optionally adding
+`--mmproj /path/to/projector.gguf` to cover text on a multimodal server.
+
+```sh
+python3 scripts/server-test-device-prefix.py \
+    --server ./build/bin/llama-server --model /path/to/Qwen3.5-2B-Q8_0.gguf
+```
+
 ## Using with CURL
 
 Using [curl](https://curl.se/). On Windows, `curl.exe` should be available in the base OS.
