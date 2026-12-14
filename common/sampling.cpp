@@ -695,6 +695,60 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+static bool can_verify_greedy(const common_sampler * smpl, const llama_vocab * vocab) {
+    const auto & p = smpl->params;
+    static const common_params_sampling defaults;
+    int32_t suppressed = 0;
+    llama_vocab_get_suppress_tokens(vocab, &suppressed);
+    return !smpl->rbudget && !p.grammar_lazy && !p.backend_sampling &&
+           p.temp == 0 && p.dynatemp_range == 0 && p.mirostat == 0 && p.n_probs == 0 &&
+           p.penalty_repeat == 1 && p.penalty_present == 0 && p.penalty_freq == 0 &&
+           p.dry_multiplier == 0 && p.top_n_sigma < 0 && p.typ_p == 1 && p.top_p == 1 &&
+           p.xtc_probability == 0 && p.min_p >= 0 && p.min_p <= 1 && p.top_k > 0 &&
+           p.samplers == defaults.samplers && p.logit_bias.empty() && suppressed == 0;
+}
+
+// Return a token only for a unique finite maximum. Any NaN, ambiguity
+// or unsupported input goes through the full sampler.
+static int32_t unique_greedy_token(const float * scores, int32_t n) {
+    if (!scores || n < 16) {
+        return -1;
+    }
+
+    // Independent lanes allow auto-vectorization without reassociation.
+    float peaks[16];
+    std::copy_n(scores, 16, peaks);
+    int32_t i = 16;
+    for (; i <= n - 16; i += 16) {
+        for (int j = 0; j < 16; ++j) {
+            peaks[j] = std::max(peaks[j], scores[i+j]);
+        }
+    }
+    float peak = *std::max_element(peaks, peaks + 16);
+    for (; i < n; ++i) {
+        peak = std::max(peak, scores[i]);
+    }
+    if (!std::isfinite(peak)) {
+        return -1;
+    }
+
+    int32_t count = 0;
+    int32_t index = 0;
+    for (int32_t j = 0; j < n; ++j) {
+        count += !(scores[j] < peak);  // also counts unordered values
+        index |= scores[j] == peak ? j : 0;
+    }
+    return count == 1 ? index : -1;
+}
+
+llama_token common_sampler_try_greedy(const common_sampler * smpl, llama_context * ctx, int idx) {
+    const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    if (smpl->grmr || !smpl->params.grammar.empty() || smpl->params.ignore_eos || !can_verify_greedy(smpl, vocab)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    return unique_greedy_token(llama_get_logits_ith(ctx, idx), llama_vocab_n_tokens(vocab));
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 

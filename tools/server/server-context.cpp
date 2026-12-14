@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include <atomic>
 #include <thread>
+#include <string_view>
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
@@ -279,6 +280,20 @@ struct server_slot {
     // multimodal
     mtmd_context * mctx = nullptr;
     mtmd::batch_ptr mbatch = nullptr;
+
+    bool image_prefix = false;
+
+    // A loaded projector alone does not imply that the task contains media.
+    bool has_single_image() const {
+        const auto & input = task->tokens;
+        if (!mctx || !input.has_mtmd || input.empty() || input[0] == LLAMA_TOKEN_NULL ||
+                task->is_parent() || task->is_child() || !lora.empty()) {
+            return false;
+        }
+        const auto media = input.find_next_media_chunk(0);
+        return media.first && input.find_next_media_chunk(media.second).first == nullptr &&
+                mtmd_input_chunk_get_type(media.first->get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE;
+    }
 
     struct tts_ctx {
         mtmd_helper::gen_audio ctx;
@@ -1572,6 +1587,10 @@ private:
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
 
+            if (mctx && params_base.n_parallel == 1 && params_base.slot_save_path.empty()) {
+                const char * prefix = getenv("LLAMA_SERVER_IMAGE_PREFIX");
+                slot.image_prefix = prefix && std::string(prefix) == "1" && params_base.cache_ram_mib == 0;
+            }
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
@@ -4459,6 +4478,26 @@ private:
                             slot.prompt.tokens.push_back_placeholder(chunk.get());
                         }
 
+                        // This is a real decoder boundary. Store only the recurrent
+                        // state. Normal prompt matching checks the image ID and
+                        // all preceding text before it can restore the checkpoint.
+                        if (slot.image_prefix && do_checkpoint && slot.task->params.cache_prompt &&
+                                !slot.task->is_child() && !slot.task->is_parent() && slot.lora.empty() &&
+                                !ctx_dft && !slot.can_speculate() && n_swa == 0 && llama_n_rs_seq(ctx_tgt) == 0 &&
+                                llama_model_is_hybrid(model_tgt) && params_base.n_ctx_checkpoints >= 2 &&
+                                cur_token_idx > 0 && input_tokens[0] != LLAMA_TOKEN_NULL &&
+                                input_tokens.find_next_media_chunk(0).second == (size_t) cur_token_idx &&
+                                input_tokens.find_next_media_chunk(cur_token_idx).first == nullptr &&
+                                slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                            const auto * image = input_tokens.find_chunk(cur_token_idx).get();
+                            const auto mem = llama_get_memory(ctx_tgt);
+                            const auto pos = llama_memory_seq_pos_min(mem, slot.id);
+                            if (mtmd_input_chunk_get_type(image) == MTMD_INPUT_CHUNK_TYPE_IMAGE &&
+                                    std::string_view(mtmd_input_chunk_get_id(image)).size() == 64 &&
+                                    pos >= 0 && pos == llama_memory_seq_pos_max(mem, slot.id)) {
+                                create_checkpoint(slot, 0, pos, pos);
+                            }
+                        }
                         has_mtmd = true;
                     }
 
@@ -4590,6 +4629,22 @@ private:
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+
+                    // Leave all batch boundaries intact. Avoid copying the recurrent
+                    // state before the last four tokens of an uncached image prompt.
+                    static const bool skip_image_tail = [] {
+                        const char * value = getenv("LLAMA_SERVER_IMAGE_SKIP_TAIL");
+                        return value && std::string(value) == "1";
+                    }();
+                    if (do_checkpoint && skip_image_tail && !slot.task->params.cache_prompt &&
+                            params_base.n_parallel == 1 && params_base.slot_save_path.empty() &&
+                            slot.task->n_tokens() - n_tokens_start == 4 && slot.prompt.n_tokens() == slot.task->n_tokens() &&
+                            !is_last_user_message && !slot.can_speculate() && !ctx_dft && params_base.cache_ram_mib == 0 &&
+                            n_swa == 0 && llama_n_rs_seq(ctx_tgt) == 0 && llama_model_is_hybrid(model_tgt) &&
+                            slot.has_single_image()) {
+                        do_checkpoint = false;
+                        SLT_TRC(slot, "%s", "omitting uncached image tail checkpoint\n");
+                    }
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
@@ -4896,7 +4951,23 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                static const bool image_greedy = [] {
+                    const char * value = getenv("LLAMA_SERVER_IMAGE_GREEDY");
+                    return value && std::string(value) == "1";
+                }();
+                id = LLAMA_TOKEN_NULL;
+                if (image_greedy && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        slot.task->params.res_type == TASK_RESPONSE_TYPE_OAI_CHAT && !slot.can_speculate() &&
+                        !slot.task->params.stream && slot.task->params.sampling.n_probs == 0 && !slot.audio_stream &&
+                        slot.has_single_image()) {
+                    id = common_sampler_try_greedy(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                    if (id != LLAMA_TOKEN_NULL && slot.stats.n_gen == 0) {
+                        SLT_TRC(slot, "%s", "verified greedy image token\n");
+                    }
+                }
+                if (id == LLAMA_TOKEN_NULL) {
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                }
             }
 
             slot.i_batch = -1;

@@ -473,6 +473,39 @@ docker run -p 8080:8080 -v /path/to/models:/models ghcr.io/ggml-org/llama.cpp:se
 docker run -p 8080:8080 -v /path/to/models:/models --gpus all ghcr.io/ggml-org/llama.cpp:server-cuda -m models/7B/ggml-model.gguf -c 512 --host 0.0.0.0 --port 8080 --n-gpu-layers 99
 ```
 
+### Optional image prompt checkpoint
+
+Projected image features are no longer cached between requests.
+For a trusted client in a single slot (`-np 1`) without slot files,
+the following option can reuse the language model state after the image.
+Leave it off when successive requests use different images.
+
+- `LLAMA_SERVER_IMAGE_PREFIX=1` enables a recurrent checkpoint at the end
+  of the decoded image on compatible hybrid models. Use `--cache-ram 0`,
+  at least two context checkpoints and `cache_prompt: true`. A matching
+  text and image prefix can then skip the image decode. The checkpoint
+  costs time on a miss. As with other prompt reuse, validate the actual
+  sequence of requests if exact output probabilities matter.
+
+### Single-image inference
+
+The following server options default to off. Keep the same model, image
+resolution and tokenization when comparing latency.
+
+- `LLAMA_SERVER_IMAGE_SKIP_TAIL=1` with a single slot, no slot files and
+  `--cache-ram 0` skips the last recurrent checkpoint for an uncached
+  single-image prompt on compatible hybrid models. The final four tokens
+  still run separately. A subsequent cached request cannot reuse this
+  omitted checkpoint. Leave the option off if switching between uncached
+  and cached requests for the same prompt requires that checkpoint.
+- `LLAMA_SERVER_IMAGE_GREEDY=1` allows non-streaming image chat requests
+  with temperature zero, top-p one and the default sampler chain to select a
+  unique maximum directly from the logits. The normal sampler handles
+  ambiguous maxima, grammars, log probabilities, bias, penalties, speculative
+  decoding, and unsupported settings. This option does not cache replies.
+
+Pass `--mmproj` and `--image /path/to/image.png` to the prefix test below to include image requests.
+
 ### Reuse a hybrid model's recurrent prefix on the device
 
 For repeated text requests with the same system message and tool definitions, set
