@@ -83,6 +83,10 @@ struct server_prompt_cache {
         this->limit_tokens = limit_tokens;
     }
 
+    // Only the private, one-entry tool cache may borrow a device snapshot.
+    // The general cache always serializes complete host states.
+    llama_state_seq_flags tgt_flags = LLAMA_STATE_SEQ_FLAGS_NONE;
+
     std::list<server_prompt_cache_state> states;
 
     // in bytes, 0 = no limit

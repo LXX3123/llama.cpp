@@ -3873,6 +3873,7 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 }
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
+static constexpr uint32_t io_magic_aux = 0xaf143cd9;
 
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
@@ -3890,13 +3891,15 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[{seq_id, (flags & LLAMA_STATE_SEQ_FLAGS_DEVICE_AUX) != 0}]);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
 
     try {
-        io->write(&io_magic, sizeof(io_magic));
+        const bool aux = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) && (flags & LLAMA_STATE_SEQ_FLAGS_DEVICE_AUX);
+        const uint32_t magic = aux ? io_magic_aux : io_magic;
+        io->write(&magic, sizeof(magic));
         io->write(&seq_id, sizeof(seq_id));
 
         return state_seq_write_data(*io, seq_id, flags);
@@ -3907,6 +3910,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    const bool aux = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) && (flags & LLAMA_STATE_SEQ_FLAGS_DEVICE_AUX);
+    const uint32_t expected = aux ? io_magic_aux : io_magic;
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
 
     try {
@@ -3914,14 +3919,14 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
             // read the magic and the src seq_id with the host io, then switch to the device io
             uint32_t magic_read;
             io->read(&magic_read, sizeof(magic_read));
-            if (io_magic != magic_read) {
+            if (expected != magic_read) {
                 throw std::runtime_error("wrong sequence state magic");
             }
 
             llama_seq_id seq_id_read;
             io->read(&seq_id_read, sizeof(seq_id_read));
 
-            const auto it = mem_storage.find(seq_id_read);
+            const auto it = mem_storage.find({seq_id_read, aux});
             if (it == mem_storage.end()) {
                 throw std::runtime_error(format("no device state stored for seq_id %d", seq_id_read));
             }
@@ -3931,7 +3936,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
         uint32_t magic_read;
         io->read(&magic_read, sizeof(magic_read));
-        if (io_magic != magic_read) {
+        if (expected != magic_read) {
             throw std::runtime_error("wrong sequence state magic");
         }
 

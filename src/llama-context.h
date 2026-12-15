@@ -493,8 +493,8 @@ private:
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
 
-    // keep copies of the per-sequence memory on the device
-    std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+    // Index by sequence and the primary/auxiliary device snapshot selector.
+    std::map<std::pair<llama_seq_id, bool>, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
 

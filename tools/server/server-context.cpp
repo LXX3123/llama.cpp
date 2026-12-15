@@ -372,6 +372,9 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // One private tool snapshot while the single slot processes media.
+    std::unique_ptr<server_prompt_cache> parked_tool;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -379,7 +382,8 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const auto flags = prompt_cache.tgt_flags;
+        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, flags);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
@@ -392,7 +396,7 @@ struct server_slot {
             return false;
         }
 
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, flags);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
@@ -1968,6 +1972,52 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    static bool can_park_tool_prompt(const server_task & t) {
+        return t.type == SERVER_TASK_TYPE_COMPLETION && t.params.cache_prompt &&
+            t.params.sampling.grammar.type == COMMON_GRAMMAR_TYPE_TOOL_CALLS &&
+            !t.params.sampling.grammar.empty() &&
+            t.tokens.find_next_media_chunk(0).first == nullptr;
+    }
+
+    void park_tool_prompt(server_slot & slot, const server_task & task, bool had_tool) {
+        static const bool park = [] {
+            const char * v = getenv("LLAMA_SERVER_TOOL_PARK");
+            return v && std::string(v) == "1";
+        }();
+        if (!park || !slot.lora.empty() || task.type != SERVER_TASK_TYPE_COMPLETION ||
+                task.is_child() || task.is_stateless() || task.tokens.empty()) {
+            slot.parked_tool.reset();
+            return;
+        }
+        if (task.tokens.find_next_media_chunk(0).first != nullptr) {
+            if (had_tool && !slot.prompt.checkpoints.empty() &&
+                    slot.prompt.tokens.find_next_media_chunk(0).first == nullptr) {
+                slot.parked_tool.reset(new server_prompt_cache(192, slot.n_ctx));
+                // Keep this snapshot separate from the active device prefix.
+                // Bound tensor bytes because device serialization counts metadata only.
+                static const bool device = [] {
+                    const char * v = getenv("LLAMA_SERVER_TOOL_PARK_DEVICE");
+                    return v && std::string(v) == "1";
+                }();
+                if (device && !ctx_dft) {
+                    const size_t bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                    if (bytes > 0 && bytes <= 64*1024*1024) {
+                        slot.parked_tool->tgt_flags = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE | LLAMA_STATE_SEQ_FLAGS_DEVICE_AUX;
+                        SLT_TRC(slot, "parking tool state on device (%zu bytes)\n", bytes);
+                    }
+                }
+                if (!slot.prompt_save(*slot.parked_tool)) {
+                    slot.parked_tool.reset();
+                }
+            }
+        } else if (slot.parked_tool) {
+            if (can_park_tool_prompt(task) && !slot.prompt_load(*slot.parked_tool, task.tokens, slot.lora)) {
+                slot.prompt_clear();
+            }
+            slot.parked_tool.reset();
+        }
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
@@ -2119,6 +2169,10 @@ private:
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
+        if (params_base.n_parallel == 1 && !spec && !ctx_dft && params_base.cache_ram_mib == 0 &&
+                params_base.slot_save_path.empty() && llama_model_is_hybrid(model_tgt)) {
+            park_tool_prompt(slot, task, slot.task_prev && can_park_tool_prompt(*slot.task_prev));
+        }
         slot.task = std::make_unique<const server_task>(std::move(task));
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {

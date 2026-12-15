@@ -506,6 +506,35 @@ resolution and tokenization when comparing latency.
 
 Pass `--mmproj` and `--image /path/to/image.png` to the prefix test below to include image requests.
 
+### Park a tool prompt across image requests
+
+Set `LLAMA_SERVER_TOOL_PARK=1` to save one text tool prompt before the slot processes
+images and consider it for the next text tool request. Token-prefix, adapter and
+checkpoint checks still apply. Images can differ on every request.
+
+This experimental option requires a hybrid model, `-np 1 --cache-ram 0`, prompt
+caching for tool requests, no LoRA adapters, no slot files and no speculative
+decoder or draft model. It does not collect n-grams or predict draft tokens.
+
+The default storage is a host cache capped at 192 MiB. Also set
+`LLAMA_SERVER_TOOL_PARK_DEVICE=1` to keep states of at most 64 MiB on the GPU.
+An auxiliary device snapshot keeps the parked state separate from the active
+prefix snapshot. Larger states fall back to the host cache. Both options default
+to off. `LLAMA_SERVER_DEVICE_PREFIX=1` can be used alongside these options.
+
+A 32-request RTX 5060 Laptop / Qwen3.5-2B Q8_0 test of alternating tool parsing
+and single-image localization measured 922.52 ms for the upstream baseline,
+907.23 ms for this fork before parking, and 589.91 ms with parking and GPU storage
+enabled. The reduction against upstream was 332.61 ms (36.05%). These are warm,
+single-client workflow measurements, not cold-start or multi-client results.
+Localization outputs matched in all 32 requests. Two tool parameter outputs
+differed, including a navigation direction. Prompt reuse can change the numerical
+execution path. Output equivalence has not been established, so validate tool
+arguments before using this experimental option for navigation.
+
+Run `scripts/server-test-tool-park.py` with a hybrid model, mmproj and an image
+to check disabled, host and GPU storage modes.
+
 ### Reuse a hybrid model's recurrent prefix on the device
 
 For repeated text requests with the same system message and tool definitions, set

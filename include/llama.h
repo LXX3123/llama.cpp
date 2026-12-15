@@ -932,8 +932,12 @@ extern "C" {
 #define LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY 1
 
 // Keeps the tensor data on device buffers (i.e. not accessible in host memory, but faster save/load).
-// Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
+// A save invalidates prior device snapshots for the same sequence and buffer.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
+
+// With ON_DEVICE, use an independent buffer for the same sequence. Supply the
+// same flags on restore. Storage is allocated lazily on the first save.
+#define LLAMA_STATE_SEQ_FLAGS_DEVICE_AUX 4
 
     typedef uint32_t llama_state_seq_flags;
 
